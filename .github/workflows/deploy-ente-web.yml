@@ -1,0 +1,79 @@
+name: Sync Ente Web to Cloudflare Pages
+
+on:
+  schedule:
+    # Weekly sync every Sunday at 05:30 UTC (after server update.sh at 05:00 UTC)
+    - cron: '30 5 * * 0'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Ignore image digest cache and force redeploy all apps'
+        required: false
+        default: false
+        type: boolean
+
+env:
+  ENTE_API_ORIGIN: https://api.ente.owowo.dev
+  ENTE_PHOTOS_ORIGIN: https://photos.ente.owowo.dev
+  ENTE_ALBUMS_ORIGIN: https://albums.ente.owowo.dev
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull latest ghcr.io/ente/web and check digest
+        id: pull
+        run: |
+          docker pull ghcr.io/ente/web:latest
+          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' ghcr.io/ente/web:latest | awk -F'@' '{print $2}')
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Current image digest: $DIGEST"
+
+      - name: Check if this digest was already deployed
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: .deployed-digest
+          key: ente-web-digest-${{ steps.pull.outputs.digest }}
+
+      - name: Extract static apps from image
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force == true
+        run: |
+          mkdir -p ./out
+          docker run --rm --entrypoint sh \
+            -v "$PWD/out:/export" \
+            -e ENTE_API_ORIGIN="$ENTE_API_ORIGIN" \
+            -e ENTE_PHOTOS_ORIGIN="$ENTE_PHOTOS_ORIGIN" \
+            -e ENTE_ALBUMS_ORIGIN="$ENTE_ALBUMS_ORIGIN" \
+            ghcr.io/ente/web:latest \
+            -c '/docker-entrypoint.d/90-replace-ente-env.sh && cp -a /out/. /export/'
+          ls -la ./out
+
+      - name: Setup Node.js
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force == true
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Deploy all 10 Ente web apps to Cloudflare Pages
+        if: steps.cache.outputs.cache-hit != 'true' || inputs.force == true
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          npm install -g wrangler
+          APPS="photos accounts albums auth cast share embed paste locker memories"
+          for app in $APPS; do
+            if [ ! -d "./out/$app" ]; then
+              echo "Skipping $app (directory not found in image)"
+              continue
+            fi
+            PROJECT="ente-$app"
+            echo "=== Deploying $PROJECT ==="
+            wrangler pages project create "$PROJECT" --production-branch=main 2>/dev/null || true
+            wrangler pages deploy "./out/$app" \
+              --project-name="$PROJECT" \
+              --branch=main \
+              --commit-dirty=true
+          done
+          echo "${{ steps.pull.outputs.digest }}" > .deployed-digest
